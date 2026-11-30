@@ -23,7 +23,7 @@ initialize_database(config.database_path)
 
 st.title("Mverify")
 st.caption("Local-first RTL design verification assistant")
-st.info("Mverify v0.17.0 — evidence-grounded RTL analysis, protocol-aware verification planning, and simulation intelligence.")
+st.info("Mverify v0.17.1 — evidence-grounded RTL analysis, protocol-aware verification planning, and simulation intelligence.")
 
 with st.sidebar:
     st.header("Project")

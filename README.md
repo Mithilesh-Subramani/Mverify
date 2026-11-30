@@ -1,4 +1,4 @@
-# Mverify 0.16.2 — Mcore-Centric RTL Verification Intelligence
+# Mverify 0.17.1 — Mcore-Centric RTL Verification Intelligence
 
 Mverify is the RTL project workbench; Mcore is its separately runnable local reasoning and retrieval service. Together they provide project inventory, a source-grounded Universal Design Model (UDM), requirement triage, scoped retrieval, evidence-checked engineering answers, verification planning and UVM scaffold generation.
 
@@ -63,6 +63,6 @@ UDM and the lightweight parser are evidence-bearing structural summaries, not a 
 - **Verification readiness report:** summarizes interface candidates, FSM candidates, requirement review state and explicit evidence limitations.
 - **Hybrid model routing:** Ollama remains the default. Cloud inference is disabled by default and requires configured credentials plus an explicit per-request `cloud_approved=true` and `data_classification="approved_for_cloud"`. Sensitive project data stays on the local route by default.
 
-The Streamlit workbench is optional. Install it with `python -m pip install '.[ui]'`, then run `streamlit run app.py`. The desktop application remains available through `python desktop_app.py`.
+The Streamlit workbench is the recommended server UI. Install it with `python -m pip install '.[ui]'`, then run `streamlit run app.py`. The native Tk desktop remains optional and requires OS-level Tkinter support.
 
 See `KNOWN_LIMITATIONS_v0.16.0.md`, `MCORE_API_v0.16.0.md` and `UNIVERSAL_RTL_ARCHITECTURE.md`.

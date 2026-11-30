@@ -1,4 +1,4 @@
-from desktop_app import format_mcore_response
+from mverify.core.presentation import format_mcore_response
 
 
 def test_formats_engineering_result_as_readable_sections():
