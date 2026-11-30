@@ -19,6 +19,7 @@ from mcore.reasoning.evaluation import validate_engineering_claims
 from mcore.reasoning.context_builder import build_engineering_context
 from mcore.migrations.runner import run_migrations
 from mcore.evaluation.retrieval import evaluate_retrieval
+from mverify.core.synopsys_coverage import parse_urg_report, compare_coverage
 
 CONFIG = load_config()
 API_VERSION = "1.0"
@@ -78,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
         route = parsed.path.removeprefix("/api/v1") or "/"
         if route == "/health":
             return _json(self, 200, {"service": "Mcore", "status": "ready",
-                                     "version": "0.16.0", "api_version": API_VERSION,
+                                     "version": "0.17.0", "api_version": API_VERSION,
                                      "data_dir": str(DATA), "ollama_url": CONFIG.ollama_url,
                                      "configured_model": CONFIG.model, "embedding_model": CONFIG.embedding_model,
                                      "bind_host": CONFIG.host})
@@ -90,6 +91,11 @@ class Handler(BaseHTTPRequestHandler):
                 return _json(self, 200, OllamaClient().model_status())
             except Exception as exc:
                 return _json(self, 503, {"error": str(exc), "configured_model": CONFIG.model, "fallback_selected": False})
+        if route == "/ollama/diagnostics":
+            try:
+                return _json(self, 200, OllamaClient().diagnostics(test_inference=parse_qs(parsed.query).get("test", ["0"])[0] == "1"))
+            except Exception as exc:
+                return _json(self, 503, {"status": "failed", "error": str(exc)})
         if route == "/training/examples":
             status = parse_qs(parsed.query).get("status", [None])[0]
             return _json(self, 200, {"examples": TRAINING.list(status=status)})
@@ -184,6 +190,35 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(evidence, list): return _json(self, 400, {"error": "evidence_must_be_array"})
             return _json(self, 200, validate_engineering_claims(data.get("result", {}), evidence, project_id))
 
+        if route == "/coverage/import":
+            report_path = data.get("report_path")
+            if not isinstance(report_path, str) or not report_path.strip():
+                return _json(self, 400, {"error": "report_path_required"})
+            try:
+                parsed = parse_urg_report(report_path)
+                coverage_dir = DATA / "coverage_imports"
+                coverage_dir.mkdir(parents=True, exist_ok=True)
+                run_id = uuid.uuid4().hex
+                stored = coverage_dir / (run_id + ".json")
+                stored.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+                parsed["run_id"] = run_id
+                parsed["stored_report"] = str(stored)
+                return _json(self, 201, parsed)
+            except FileNotFoundError:
+                return _json(self, 404, {"error": "coverage_report_not_found"})
+            except Exception as exc:
+                return _json(self, 400, {"error": "coverage_import_failed", "detail": str(exc)})
+
+        if route == "/coverage/compare":
+            baseline, current = data.get("baseline"), data.get("current")
+            if not isinstance(baseline, dict) or not isinstance(current, dict):
+                return _json(self, 400, {"error": "baseline_and_current_reports_required"})
+            return _json(self, 200, compare_coverage(baseline, current))
+
+        if route == "/ollama/diagnostics":
+            try: return _json(self, 200, OllamaClient().diagnostics(test_inference=data.get("test_inference") is True))
+            except Exception as exc: return _json(self, 503, {"status": "failed", "error": str(exc)})
+
         if route == "/evaluation/retrieval":
             cases=data.get("cases")
             if not isinstance(cases,list) or len(cases)>100: return _json(self,400,{"error":"cases_must_be_array_max_100"})
@@ -213,6 +248,17 @@ class Handler(BaseHTTPRequestHandler):
                     "project_id": project_id,
                     "source": data.get("source", "unknown"),
                 })
+        if route == "/knowledge/ingest_rtl":
+            source=data.get("source", "unknown.sv"); text_value=data.get("text", "")
+            project_id=str(data.get("project_id") or "").strip()
+            if not project_id: return _json(self,400,{"error":"project_id_required"})
+            if not isinstance(text_value,str): return _json(self,400,{"error":"text_must_be_string"})
+            try:
+                result=KNOWLEDGE.ingest_rtl_text(source,text_value,project_id,source_sha256=data.get("source_sha256"))
+                result["embedding_status"]=KNOWLEDGE.embedding_status()
+                return _json(self,201,result)
+            except Exception as exc: return _json(self,503,{"error":"rtl_ingestion_failed","detail":str(exc)})
+
         if route == "/knowledge/search":
             project_id = str(data.get("project_id") or "__legacy__")
             query=data.get("query","")

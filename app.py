@@ -10,7 +10,7 @@ from mverify.core.verification_planner import generate_verification_plan
 from mverify.core.requirement_intelligence import apply_auto_triage
 from mverify.core.uvm_generator import generate_uvm_project
 from mverify.core.design_intelligence import build_dut_model, propose_architectures, generate_intelligence
-from mverify.core.mcore_learning_client import record_mcore_experience
+from mverify.core.mcore_learning_client import record_mcore_experience, index_rtl_source, search_mcore_knowledge
 from mverify.core.verification_intelligence import (
     build_verification_readiness, capture_project_snapshot, compare_project_snapshots,
     discover_interface_contracts, analyze_handshake_samples, load_signal_csv,
@@ -23,7 +23,7 @@ initialize_database(config.database_path)
 
 st.title("Mverify")
 st.caption("Local-first RTL design verification assistant")
-st.info("Mverify v0.16.1 — evidence-grounded RTL analysis, protocol-aware verification planning, and simulation intelligence.")
+st.info("Mverify v0.17.0 — evidence-grounded RTL analysis, protocol-aware verification planning, and simulation intelligence.")
 
 with st.sidebar:
     st.header("Project")
@@ -128,6 +128,43 @@ if report:
         for item in discovery.get("limitations", []): st.caption(f"• {item}")
         with st.expander("Protocol and role evidence"):
             st.json({"protocol": p, "device_role": r, "generation": g})
+
+    st.divider()
+    st.header("Mcore engineering knowledge (RAG)")
+    st.caption("Index this scanned RTL into the local Mcore project store. Source files are sent only to the configured Mcore API; no cloud transfer is performed by this indexing action.")
+    import hashlib
+    project_id = hashlib.sha256(str(Path(report["project_dir"]).resolve()).encode()).hexdigest()[:24]
+    st.caption(f"Project knowledge ID: `{project_id}`")
+    if st.button("Index scanned RTL into local Mcore", key="mcore_index_rtl"):
+        indexed=[]; failed=[]
+        for source_path in report.get("files", []):
+            try:
+                source=Path(source_path)
+                if source.stat().st_size > 4*1024*1024:
+                    failed.append({"source":str(source),"error":"File exceeds 4 MB indexing limit"}); continue
+                source_text=source.read_text(encoding="utf-8",errors="replace")
+                result=index_rtl_source(source=str(source),text=source_text,project_id=project_id)
+                (indexed if result.get("ok") else failed).append({"source":str(source),"result":result})
+            except Exception as exc:
+                failed.append({"source":str(source_path),"error":str(exc)})
+        st.session_state["mcore_index_result"]={"indexed":indexed,"failed":failed,"project_id":project_id}
+    index_result=st.session_state.get("mcore_index_result")
+    if index_result and index_result.get("project_id")==project_id:
+        st.write(f"Indexed sources: **{len(index_result['indexed'])}** · Failed: **{len(index_result['failed'])}**")
+        if index_result["failed"]: st.warning("Some files could not be indexed. Check that the Mcore API is running and inspect the errors below."); st.json(index_result["failed"])
+    rag_query=st.text_input("Ask about this RTL project", placeholder="Why can tx_valid remain asserted while tx_ready is low?", key="mcore_rag_query")
+    if st.button("Retrieve engineering evidence", disabled=not rag_query.strip(), key="mcore_rag_search"):
+        st.session_state["mcore_rag_result"]=search_mcore_knowledge(query=rag_query,project_id=project_id,limit=8)
+    rag_result=st.session_state.get("mcore_rag_result")
+    if rag_result:
+        if rag_result.get("ok"):
+            payload=rag_result.get("response",{})
+            st.caption("Retrieval mode: "+str(payload.get("embedding_status",{}).get("mode","unknown")))
+            for hit in payload.get("results",[]):
+                with st.expander(f"{hit.get('source')} · {hit.get('module') or 'module unknown'} · score {hit.get('score')}"):
+                    st.caption(f"Lines {hit.get('line_start')}–{hit.get('line_end')} · {hit.get('retrieval_method')}")
+                    st.code(hit.get("content",""),language="systemverilog")
+        else: st.warning("Mcore retrieval unavailable: "+str(rag_result.get("error",rag_result.get("response"))))
 
     st.divider()
     st.header("Specification and requirements")
@@ -259,7 +296,7 @@ if report:
                     with st.expander(opt['name'] + (" — recommended" if intelligence.get('architecture_recommendation',{}).get('id')==opt['id'] else "")):
                         st.write(opt['when_to_use'])
                         st.write("**Agents**")
-                        for agent in opt['agents']: st.write("- `%s` — %s [%s]"%(agent['name'],agent['role'],agent['mode']))
+                        for agent in opt.get('agents', opt.get('components', [])): st.write("- `%s` — %s [%s]"%(agent['name'],agent['role'],agent['mode']))
                         st.write("**Advantages:** " + "; ".join(opt['advantages']))
                         st.write("**Risks:** " + "; ".join(opt['risks']))
                 st.markdown("#### Select and approve an architecture")
@@ -456,3 +493,51 @@ if report:
         file_name="mverify_scan_report.json",
         mime="application/json",
     )
+
+# Synopsys URG coverage is the authoritative code-coverage source. Mverify
+# parses exported reports; it does not emulate VCS coverage instrumentation.
+st.divider()
+st.header("Synopsys coverage intelligence")
+st.caption("Import a text, HTML or JSON report exported by Synopsys URG. Raw report provenance is retained. Code coverage is not protocol compliance.")
+from mverify.core.synopsys_coverage import parse_urg_report, compare_coverage
+urg_file = st.file_uploader("Import Synopsys URG report", type=["txt", "log", "html", "htm", "json"], key="synopsys_urg_report")
+if urg_file is not None:
+    try:
+        coverage_dir = Path(config.log_dir) / "coverage_imports"
+        coverage_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(urg_file.name).name
+        coverage_path = coverage_dir / safe_name
+        coverage_path.write_bytes(urg_file.getvalue())
+        imported = parse_urg_report(coverage_path)
+        st.session_state["mverify_urg_current"] = imported
+        st.success("URG report imported and parsed." if imported["parse_status"] == "parsed" else "Report saved, but no supported coverage fields were recognized.")
+    except Exception as exc:
+        st.error(f"Coverage import failed: {exc}")
+coverage_current = st.session_state.get("mverify_urg_current")
+if coverage_current:
+    st.write({"parse_status": coverage_current["parse_status"], "source": coverage_current["source"], "sha256": coverage_current["sha256"], "warnings": coverage_current["warnings"]})
+    metrics = coverage_current.get("metrics", {})
+    if metrics:
+        cols = st.columns(min(4, len(metrics)))
+        for idx, (metric, values) in enumerate(metrics.items()):
+            with cols[idx % len(cols)]:
+                value = values.get("percent")
+                st.metric(metric.title(), f"{value:.2f}%" if isinstance(value, (int, float)) else "Not reported")
+    if coverage_current.get("objects"):
+        st.subheader("Reported coverage objects / uncovered items")
+        st.json(coverage_current["objects"])
+    st.download_button("Download normalized coverage evidence", data=__import__("json").dumps(coverage_current, indent=2), file_name="mverify_urg_coverage.json", mime="application/json")
+    st.info("Coverage evidence is report-derived. It does not prove protocol correctness, requirement closure, or that uncovered logic is reachable.")
+
+st.divider()
+st.header("Ollama health diagnostics")
+st.caption("Checks local Ollama connectivity and model discovery. Inference checks are optional because they consume model resources.")
+if st.button("Check Ollama connection and models"):
+    try:
+        from mcore.core.ollama import OllamaClient
+        st.session_state["mverify_ollama_diag"] = OllamaClient().diagnostics(test_inference=False)
+    except Exception as exc:
+        st.session_state["mverify_ollama_diag"] = {"connection": "failed", "error": str(exc)}
+diag = st.session_state.get("mverify_ollama_diag")
+if diag:
+    st.json(diag)

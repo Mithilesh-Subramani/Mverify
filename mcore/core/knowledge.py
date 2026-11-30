@@ -4,12 +4,12 @@ Lexical retrieval always works. Vector retrieval is enabled when an embedding
 model is configured and the Ollama /api/embed endpoint is available.
 """
 from __future__ import annotations
-import sqlite3, hashlib, datetime, re, json, math
+import sqlite3, hashlib, datetime, re, json, math, time
 from pathlib import Path
 
 
 def _tokens(text: str) -> list[str]:
-    return re.findall(r"[a-zA-Z][a-zA-Z0-9_+-]{1,}", (text or "").lower())
+    return re.findall(r"[a-zA-Z_$][a-zA-Z0-9_$+-]*", (text or "").lower())
 
 
 def _cosine(a, b):
@@ -23,6 +23,9 @@ class KnowledgeStore:
         self.path=str(Path(path).expanduser()); self.embedder=embedder
         self._embedding_disabled = False
         self._embedding_disabled_reason = None
+        self._embedding_retry_after = 0.0
+        self._embedding_failures = 0
+        self._embedding_dimension = None
         Path(self.path).parent.mkdir(parents=True,exist_ok=True)
         with sqlite3.connect(self.path) as c:
             c.execute("CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, source TEXT, sha256 TEXT UNIQUE, topic TEXT, content TEXT, created_at TEXT)")
@@ -55,23 +58,37 @@ class KnowledgeStore:
         return chunks
 
     def _embedding(self, text):
-        if not self.embedder or self._embedding_disabled: return None
+        if not self.embedder: return None
+        # Recover automatically after transient Ollama failures. Do not leave
+        # vector retrieval permanently disabled for the lifetime of the process.
+        if self._embedding_disabled and time.monotonic() < self._embedding_retry_after:
+            return None
         try:
             vector=self.embedder(text)
             if not vector:
-                self._embedding_disabled=True
-                self._embedding_disabled_reason="embedding provider returned no vector"
+                raise RuntimeError("embedding provider returned no vector")
+            if self._embedding_dimension is not None and len(vector) != self._embedding_dimension:
+                raise RuntimeError(f"embedding dimension changed from {self._embedding_dimension} to {len(vector)}; re-index project with one embedding model")
+            self._embedding_dimension = len(vector)
+            self._embedding_disabled=False
+            self._embedding_disabled_reason=None
+            self._embedding_failures=0
+            self._embedding_retry_after=0.0
             return vector
         except Exception as exc:
-            # Avoid repeatedly waiting on a missing/unreachable embedding model.
+            self._embedding_failures += 1
             self._embedding_disabled=True
             self._embedding_disabled_reason=str(exc)
+            self._embedding_retry_after=time.monotonic()+min(300, 5 * (2 ** min(self._embedding_failures-1, 6)))
             return None
 
     def embedding_status(self):
+        retry_in=max(0, round(self._embedding_retry_after-time.monotonic(), 1)) if self._embedding_disabled else 0
         return {"configured":self.embedder is not None,"enabled":bool(self.embedder) and not self._embedding_disabled,
-                "disabled":self._embedding_disabled,"fallback":"lexical" if self._embedding_disabled or not self.embedder else None,
-                "reason":self._embedding_disabled_reason}
+                "disabled":self._embedding_disabled,"mode":"lexical_only" if self._embedding_disabled or not self.embedder else "hybrid",
+                "fallback":"lexical" if self._embedding_disabled or not self.embedder else None,
+                "reason":self._embedding_disabled_reason,"retry_in_seconds":retry_in,
+                "failures":self._embedding_failures,"embedding_dimension":self._embedding_dimension}
 
     def ingest_text(self, source, text, topic="unclassified", project_id="__legacy__", *,
                     module=None, symbol=None, line_start=None, line_end=None, source_sha256=None):
@@ -85,6 +102,57 @@ class KnowledgeStore:
                      module,symbol,line_start,line_end,source_sha256))
                 inserted+=cur.rowcount
         return {"source_sha256":hashlib.sha256((text or "").encode()).hexdigest(),"chunks":len(chunks),"inserted":inserted,"project_id":project_id}
+
+    @staticmethod
+    def chunk_systemverilog(text: str, max_chars: int = 2600):
+        """Split SV by module boundaries and preserve approximate source lines."""
+        lines=(text or "").splitlines()
+        chunks=[]; start=0; module="unknown"
+        module_re=re.compile(r"^\s*module\s+(?:automatic\s+|static\s+)?([A-Za-z_$][\w$]*)")
+        end_re=re.compile(r"^\s*endmodule\b")
+        while start < len(lines):
+            match=module_re.match(lines[start]);
+            if match: module=match.group(1)
+            end=start
+            while end < len(lines):
+                if end > start and module_re.match(lines[end]): break
+                if end_re.match(lines[end]):
+                    end += 1; break
+                end += 1
+            if end == start: end += 1
+            block="\n".join(lines[start:end]).strip()
+            if block:
+                # Oversized modules are split into bounded, overlapping windows.
+                if len(block) <= max_chars:
+                    chunks.append({"content":block,"module":module,"line_start":start+1,"line_end":end})
+                else:
+                    buf=[]; size=0; part_start=start
+                    for offset,line in enumerate(lines[start:end]):
+                        if size+len(line)+1 > max_chars and buf:
+                            chunks.append({"content":"\n".join(buf),"module":module,"line_start":part_start+1,"line_end":start+offset})
+                            part_start=start+offset; buf=[]; size=0
+                        buf.append(line); size += len(line)+1
+                    if buf: chunks.append({"content":"\n".join(buf),"module":module,"line_start":part_start+1,"line_end":end})
+            start=end
+        return chunks
+
+    def ingest_rtl_text(self, source, text, project_id, topic="rtl", source_sha256=None):
+        """Index RTL as module-scoped chunks with line provenance."""
+        records=self.chunk_systemverilog(text)
+        inserted=0; now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with sqlite3.connect(self.path) as c:
+            for item in records:
+                content=item["content"]
+                # Add declarations and identifiers to searchable metadata, not fabricated semantics.
+                symbols=list(dict.fromkeys(re.findall(r"\b[A-Za-z_$][A-Za-z0-9_$]*\b",content)))
+                digest=hashlib.sha256((str(project_id)+"\0"+str(source)+"\0"+content).encode()).hexdigest()
+                emb=self._embedding(content)
+                cur=c.execute("INSERT OR IGNORE INTO chunks(source,sha256,topic,content,created_at,project_id,embedding,module,symbol,line_start,line_end,source_sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (str(source),digest,str(topic),content,now,str(project_id),json.dumps(emb) if emb else None,
+                     item["module"],None,item["line_start"],item["line_end"],source_sha256))
+                inserted += cur.rowcount
+        return {"source":str(source),"project_id":project_id,"chunks":len(records),"inserted":inserted,
+                "modules":sorted({x["module"] for x in records}),"source_sha256":source_sha256 or hashlib.sha256((text or "").encode()).hexdigest()}
 
     def clear_project(self, project_id):
         with sqlite3.connect(self.path) as c: cur=c.execute("DELETE FROM chunks WHERE project_id=?",(str(project_id),))
@@ -109,6 +177,10 @@ class KnowledgeStore:
             if module and (not mod or str(mod).lower()!=str(module).lower()): continue
             if symbol and (not sym or str(sym).lower()!=str(symbol).lower()): continue
             low=content.lower(); lex=sum(low.count(t) for t in terms)
+            # Exact SV identifier matches are high-value retrieval evidence.
+            identifiers=set(re.findall(r"[a-zA-Z_$][a-zA-Z0-9_$]*", query.lower()))
+            exact_hits=sum(1 for token in identifiers if re.search(r"(?<![a-zA-Z0-9_$])"+re.escape(token)+r"(?![a-zA-Z0-9_$])", low))
+            lex += exact_hits * 2
             vec=0.0
             if qemb and rawemb:
                 try: vec=max(0.0,_cosine(qemb,json.loads(rawemb)))

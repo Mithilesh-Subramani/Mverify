@@ -34,3 +34,20 @@ def test_hybrid_embedding_score_is_used_when_embedder_available(tmp_path):
     found = store.search("sum arithmetic", project_id="alu")
     assert found
     assert found[0]["semantic_score"] > 0.9
+
+
+def test_rtl_ingestion_is_module_scoped_and_keeps_line_provenance(tmp_path):
+    store = KnowledgeStore(tmp_path / "knowledge.sqlite3")
+    rtl = """module tx_unit(input logic clk, input logic valid, output logic ready);
+logic busy;
+always_ff @(posedge clk) busy <= valid && !ready;
+endmodule
+module rx_unit(input logic data_in, output logic data_out);
+assign data_out = data_in;
+endmodule
+"""
+    result = store.ingest_rtl_text("pcie.sv", rtl, "pcie-project")
+    assert result["modules"] == ["rx_unit", "tx_unit"]
+    found = store.search("tx_unit valid ready", project_id="pcie-project")
+    assert found and found[0]["module"] == "tx_unit"
+    assert found[0]["line_start"] is not None

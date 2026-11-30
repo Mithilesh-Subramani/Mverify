@@ -183,10 +183,9 @@ def propose_architectures(model):
     return options
 
 def _ollama(prompt, model, url, timeout=90):
-    payload=json.dumps({'model':model,'prompt':prompt,'stream':False,'format':'json'}).encode()
-    req=urllib.request.Request(url.rstrip('/')+'/api/generate',data=payload,headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=timeout) as resp: data=json.loads(resp.read().decode())
-    return data.get('response','')
+    """Use the shared version-aware Ollama adapter rather than a second client."""
+    from mcore.core.ollama import OllamaClient
+    return json.dumps(OllamaClient(base_url=url, model=model, timeout=timeout).generate_json(prompt))
 
 def generate_intelligence(model, architectures, requirements, ollama_enabled=False, ollama_model='qwen2.5-coder:7b', ollama_url='http://localhost:11434'):
     """Produce a DUT-specific report. Local model is advisory; facts remain evidence-backed."""
